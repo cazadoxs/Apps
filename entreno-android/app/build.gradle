@@ -1,0 +1,41 @@
+plugins { id 'com.android.application' }
+
+def ks = new Properties()
+def ksFile = rootProject.file('keystore.properties')
+if (ksFile.exists()) ks.load(new FileInputStream(ksFile))
+
+android {
+    namespace 'com.entreno.app'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'com.entreno.app'
+        minSdk 24
+        targetSdk 35
+        versionCode 1
+        versionName '1.0'
+    }
+    signingConfigs {
+        release {
+            if (ksFile.exists()) {
+                storeFile file(ks['storeFile']); storePassword ks['storePassword']
+                keyAlias ks['keyAlias']; keyPassword ks['keyPassword']
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig ksFile.exists() ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}
+
+dependencies { implementation 'androidx.webkit:webkit:1.12.1' }
+
+// La app web (../entreno) se copia dentro del APK en cada compilación.
+tasks.register('copyWeb', Copy) {
+    from(rootProject.file('../entreno')) { include 'index.html', '*.png' }
+    into 'src/main/assets/www'
+}
+preBuild.dependsOn copyWeb

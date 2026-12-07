@@ -130,6 +130,7 @@ aside.open{transform:none;visibility:visible}
       <button role="tab" data-v="analisis">Análisis</button>
     </div>
     <button class="pri" id="nueva">+ Sesión</button>
+    <button id="syncBtn" class="pri" hidden>⟳ Sincronizar</button>
     <button id="datosBtn">Datos</button>
     <button id="coachBtn">Claude coach</button>
   </div>
@@ -172,6 +173,13 @@ aside.open{transform:none;visibility:visible}
 </aside>
 <dialog id="dd"><div class="dlg">
   <div class="row" style="justify-content:space-between"><h2 class="big" style="font-size:30px">Copia y sincronización</h2><button type="button" class="ghost" id="ddX" aria-label="Cerrar">✕</button></div>
+  <div id="syncCfg" hidden style="display:grid;gap:10px;padding:14px;border:1px solid var(--line);border-radius:12px">
+    <strong>Sincronización automática con Claude</strong>
+    <p class="note" style="margin:0">Tus sesiones se guardan en un archivo de tu repositorio privado de GitHub. Claude lo lee y lo edita; la app lo sincroniza al abrirse, al recuperar conexión, tras cada cambio y al pulsar «Sincronizar».</p>
+    <label>Repositorio (usuario/nombre)<input id="sRepo" placeholder="cazadoxs/entreno-datos" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+    <label>Token de GitHub (acceso solo a ese repositorio, permiso Contents: lectura y escritura)<input id="sTok" type="password" autocomplete="off" placeholder="github_pat_…"></label>
+    <div class="row"><button class="pri" id="sSave" type="button">Guardar y sincronizar</button><button class="ghost" id="sOff" type="button">Desconectar</button></div>
+  </div>
   <p class="note" id="ddInfo" style="margin:0"></p>
   <div class="row"><button class="pri" id="expCopy">Copiar mis datos</button><a id="expFile" style="display:none;align-items:center;min-height:44px;border:1px solid var(--line);border-radius:10px;padding:0 14px;color:var(--ink);font-weight:600;text-decoration:none">Descargar archivo</a></div>
   <label>Pegar datos para importar (se combinan: gana la versión más reciente de cada sesión)<textarea id="impTxt" placeholder='{"app":"entreno","sesiones":[...]}'></textarea></label>
@@ -209,8 +217,11 @@ if(location.hash.slice(1) in {calendario:1,semana:1,tabla:1,analisis:1})st.v=loc
 /* ---------- datos ---------- */
 const LK='entreno.local';
 const STANDALONE=!window.claude;
+const TK='entreno.borradas',CK='entreno.sync';
+let tomb={};try{tomb=JSON.parse(localStorage.getItem(TK)||'{}')}catch(e){}
+const tombSave=()=>{try{localStorage.setItem(TK,JSON.stringify(tomb))}catch(e){}};
 const localLoad=()=>{try{S=JSON.parse(localStorage.getItem(LK)||'[]')}catch(e){S=[]}};
-const localSave=()=>{try{localStorage.setItem(LK,JSON.stringify(S))}catch(e){}};
+const localSave=()=>{try{localStorage.setItem(LK,JSON.stringify(S))}catch(e){}if(typeof autoSync==='function')autoSync()};
 const clean=s=>{const o={fecha:s.fecha,hora:s.hora||'',tipo:s.tipo,titulo:String(s.titulo||'').slice(0,80),estado:s.estado||'plan',dur:num(s.dur),dist:num(s.dist),rpe:num(s.rpe),ejercicios:(s.ejercicios||[]).slice(0,40).map(e=>({n:String(e.n||'').slice(0,60),s:num(e.s),r:String(e.r??''),kg:num(e.kg)})),notas:String(s.notas||'').slice(0,2000),act:new Date().toISOString()};return o};
 async function save(s){
   const i=S.findIndex(x=>x.id===s.id);const o={id:s.id,...clean(s)};
@@ -219,7 +230,7 @@ async function save(s){
 }
 async function del(id){
   const s=S.find(x=>x.id===id);S=S.filter(x=>x.id!==id);render();
-  if(col){try{await col.doc(id).delete()}catch(e){toast('No se pudo borrar')}}else localSave();
+  if(col){try{await col.doc(id).delete()}catch(e){toast('No se pudo borrar')}}else{tomb[id]=new Date().toISOString();tombSave();localSave()}
   return s;
 }
 function setSync(t){$('#sync').textContent=t}
@@ -418,11 +429,55 @@ async function ask(){
 }
 $('#cf').addEventListener('submit',e=>{e.preventDefault();ask()});
 
+/* ---------- sincronización con GitHub ---------- */
+let cfg={};try{cfg=JSON.parse(localStorage.getItem(CK)||'{}')}catch(e){}
+let syncing=false,again=false,aT=null;
+const b64e=t=>{const u=new TextEncoder().encode(t);let s='';for(let i=0;i<u.length;i+=8192)s+=String.fromCharCode.apply(null,u.subarray(i,i+8192));return btoa(s)};
+const b64d=c=>new TextDecoder().decode(Uint8Array.from(atob(c.replace(/\s/g,'')),ch=>ch.charCodeAt(0)));
+function autoSync(){if(!cfg.token||col)return;clearTimeout(aT);aT=setTimeout(sync,3000)}
+function syncMsg(t){$('#syncBtn').textContent=t}
+async function sync(manual){
+  if(!STANDALONE)return;
+  if(!cfg.token||!cfg.repo){if(manual){$('#datosBtn').click();toast('Configura la sincronización una sola vez')}return}
+  if(!navigator.onLine){if(manual)toast('Sin conexión: se sincronizará al volver la conexión');return}
+  if(syncing){again=true;return}
+  syncing=true;syncMsg('⟳ Sincronizando…');
+  const url=`https://api.github.com/repos/${cfg.repo}/contents/entreno/sesiones.json`,H={Authorization:'Bearer '+cfg.token,Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'};
+  try{
+    for(let n=0;n<3;n++){
+      const g=await fetch(url+'?t='+Date.now(),{headers:H,cache:'no-store'});
+      let rem={sesiones:[],borradas:{}},sha;
+      if(g.ok){const j=await g.json();sha=j.sha;try{rem=JSON.parse(b64d(j.content||''))}catch(e){throw new Error('El archivo de GitHub no es JSON válido')}}
+      else if(g.status!==404)throw new Error(g.status===401?'Token no válido o caducado':g.status===403?'El token no tiene permiso para ese repositorio':'GitHub respondió '+g.status);
+      const T2={...(rem.borradas||{})};for(const k in tomb)if(!T2[k]||tomb[k]>T2[k])T2[k]=tomb[k];
+      const m=new Map();for(const x of [...(rem.sesiones||[]),...S]){if(!x||!x.id||!x.fecha)continue;const e=m.get(x.id);if(!e||(x.act||'')>(e.act||''))m.set(x.id,x)}
+      for(const [k,x] of m)if(T2[k]&&T2[k]>=(x.act||''))m.delete(k);
+      const out=[...m.values()].sort((a,b)=>a.fecha.localeCompare(b.fecha)||String(a.id).localeCompare(String(b.id)));
+      S=out.map(x=>({...x}));tomb=T2;tombSave();try{localStorage.setItem(LK,JSON.stringify(S))}catch(e){}render();
+      const key=x=>JSON.stringify(x.sesiones.map(s=>[s.id,s.act]))+JSON.stringify(Object.keys(x.borradas||{}).sort());
+      if(sha&&key(rem)===key({sesiones:out,borradas:T2}))break;
+      const body=JSON.stringify({app:'entreno',v:1,actualizado:new Date().toISOString(),nota:'Archivo de la app Plan de entreno. act = última modificación (ISO). Para borrar una sesión, quítala y añade su id a borradas con la hora actual.',sesiones:out,borradas:T2},null,1);
+      const p=await fetch(url,{method:'PUT',headers:H,body:JSON.stringify({message:'Sincronización app entreno',content:b64e(body),...(sha?{sha}:{})})});
+      if(p.ok)break;
+      if(p.status===409||p.status===422){continue}
+      throw new Error(p.status===404?'No encuentro el repositorio (revisa el nombre y el token)':'GitHub respondió '+p.status+' al guardar');
+    }
+    cfg.last=new Date().toISOString();try{localStorage.setItem(CK,JSON.stringify(cfg))}catch(e){}
+    setSync(`Sincronizado con Claude a las ${new Date().toLocaleTimeString('es-ES',{hour:'2-digit',minute:'2-digit'})} · ${S.length} sesiones`);
+    if(manual)toast('Sincronizado');
+  }catch(e){setSync('No se pudo sincronizar: '+(e.message||e));if(manual)toast(e.message||'Error al sincronizar')}
+  syncing=false;syncMsg('⟳ Sincronizar');if(again){again=false;sync()}
+}
+$('#syncBtn').onclick=()=>sync(true);
+$('#sSave').onclick=()=>{cfg={repo:$('#sRepo').value.trim().replace(/^https:\/\/github\.com\//,'').replace(/\/$/,''),token:$('#sTok').value.trim()};if(!/^[\w.-]+\/[\w.-]+$/.test(cfg.repo)||!cfg.token)return toast('Revisa el repositorio y el token');try{localStorage.setItem(CK,JSON.stringify(cfg))}catch(e){}$('#dd').close();sync(true)};
+$('#sOff').onclick=()=>{cfg={};try{localStorage.removeItem(CK)}catch(e){}$('#sTok').value='';toast('Sincronización desconectada')};
+
 /* ---------- copia / importación ---------- */
 const exportTxt=()=>JSON.stringify({app:'entreno',v:1,exportado:new Date().toISOString(),sesiones:S.map(({id,...x})=>({id,...x}))});
 $('#datosBtn').onclick=()=>{
-  $('#ddInfo').textContent=col?'Estás en la versión conectada con Claude. Pega aquí los datos copiados desde la app del móvil para que Claude los vea, o copia estos datos para llevarlos a la app.':'Estás en la app de tu dispositivo. Pulsa «Copiar mis datos» y pégalos en «Datos → Importar» de la versión de claude.ai (o directamente en el chat con Claude). Para traer cambios de Claude, pega aquí sus datos.';
-  const a=$('#expFile');if(STANDALONE){try{a.href=URL.createObjectURL(new Blob([exportTxt()],{type:'application/json'}));a.download='entreno-'+today()+'.json';a.style.display='inline-flex'}catch(e){}}
+  $('#syncCfg').hidden=!STANDALONE;$('#sRepo').value=cfg.repo||'';$('#sTok').value=cfg.token||'';
+  $('#ddInfo').textContent=col?'Estás en la versión conectada con Claude. Pega aquí los datos copiados desde la app del móvil para que Claude los vea, o copia estos datos para llevarlos a la app.':'Copia de seguridad manual: copia tus datos o pega aquí unos datos para combinarlos con los tuyos.';
+  const a=$('#expFile');if(window.AndroidApp){a.style.display='inline-flex';a.removeAttribute('href');a.onclick=()=>{try{AndroidApp.saveFile('entreno-'+today()+'.json',exportTxt());toast('Guardado en Descargas')}catch(e){toast('No se pudo guardar')}}}else if(STANDALONE){try{a.href=URL.createObjectURL(new Blob([exportTxt()],{type:'application/json'}));a.download='entreno-'+today()+'.json';a.style.display='inline-flex'}catch(e){}}
   $('#dd').showModal()};
 $('#ddX').onclick=()=>$('#dd').close();
 $('#expCopy').onclick=async()=>{try{await navigator.clipboard.writeText(exportTxt());toast(`Copiadas ${S.length} sesiones`)}catch(e){$('#impTxt').value=exportTxt();$('#impTxt').select();toast('Selecciona el texto y cópialo')}};
@@ -440,11 +495,11 @@ $('#impFile').onchange=async e=>{const f=e.target.files[0];if(f)importar(await f
 if(STANDALONE){
   for(const [rel,href] of [['manifest','manifest.webmanifest'],['apple-touch-icon','icon-180.png']]){const l=document.createElement('link');l.rel=rel;l.href=href;document.head.append(l)}
   const m=document.createElement('meta');m.name='theme-color';m.content='#12151c';document.head.append(m);
-  if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js').catch(()=>{});
-  addEventListener('online',()=>connect());addEventListener('offline',()=>connect());
+  if(!window.AndroidApp&&'serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js').catch(()=>{});
+  addEventListener('online',()=>{connect();sync()});addEventListener('offline',()=>connect());
 }
 render();connect();
-if(STANDALONE)$('#coachBtn').hidden=true;
+if(STANDALONE){$('#coachBtn').hidden=true;$('#syncBtn').hidden=false;setTimeout(sync,600)}
 use('sample').then(s=>{sample=s;if(!s)$('#coachBtn').title='Disponible al abrir la app en claude.ai'}).catch(()=>{});
 }
 </script>
