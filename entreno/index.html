@@ -130,6 +130,7 @@ aside.open{transform:none;visibility:visible}
       <button role="tab" data-v="analisis">Análisis</button>
     </div>
     <button class="pri" id="nueva">+ Sesión</button>
+    <button id="datosBtn">Datos</button>
     <button id="coachBtn">Claude coach</button>
   </div>
 </header>
@@ -169,6 +170,13 @@ aside.open{transform:none;visibility:visible}
     <form class="row" id="cf" style="flex-wrap:nowrap"><input id="ci" placeholder="Ej. Planifica 4 días de fuerza la semana que viene" autocomplete="off"><button class="pri" id="cs">Enviar</button></form>
   </div>
 </aside>
+<dialog id="dd"><div class="dlg">
+  <div class="row" style="justify-content:space-between"><h2 class="big" style="font-size:30px">Copia y sincronización</h2><button type="button" class="ghost" id="ddX" aria-label="Cerrar">✕</button></div>
+  <p class="note" id="ddInfo" style="margin:0"></p>
+  <div class="row"><button class="pri" id="expCopy">Copiar mis datos</button><a id="expFile" style="display:none;align-items:center;min-height:44px;border:1px solid var(--line);border-radius:10px;padding:0 14px;color:var(--ink);font-weight:600;text-decoration:none">Descargar archivo</a></div>
+  <label>Pegar datos para importar (se combinan: gana la versión más reciente de cada sesión)<textarea id="impTxt" placeholder='{"app":"entreno","sesiones":[...]}'></textarea></label>
+  <div class="row"><button id="impBtn">Importar</button><label class="ghost" style="display:inline-flex;align-items:center;min-height:44px;border:1px solid var(--line);border-radius:10px;padding:0 14px;color:var(--ink);font-weight:600;cursor:pointer">Abrir archivo<input type="file" id="impFile" accept=".json,application/json" hidden></label></div>
+</div></dialog>
 <div id="toastBox"></div>
 
 <script>
@@ -200,6 +208,7 @@ if(location.hash.slice(1) in {calendario:1,semana:1,tabla:1,analisis:1})st.v=loc
 
 /* ---------- datos ---------- */
 const LK='entreno.local';
+const STANDALONE=!window.claude;
 const localLoad=()=>{try{S=JSON.parse(localStorage.getItem(LK)||'[]')}catch(e){S=[]}};
 const localSave=()=>{try{localStorage.setItem(LK,JSON.stringify(S))}catch(e){}};
 const clean=s=>{const o={fecha:s.fecha,hora:s.hora||'',tipo:s.tipo,titulo:String(s.titulo||'').slice(0,80),estado:s.estado||'plan',dur:num(s.dur),dist:num(s.dist),rpe:num(s.rpe),ejercicios:(s.ejercicios||[]).slice(0,40).map(e=>({n:String(e.n||'').slice(0,60),s:num(e.s),r:String(e.r??''),kg:num(e.kg)})),notas:String(s.notas||'').slice(0,2000),act:new Date().toISOString()};return o};
@@ -217,7 +226,7 @@ function setSync(t){$('#sync').textContent=t}
 async function connect(){
   localLoad();render();
   try{db=await use('db')}catch(e){db=null}
-  if(!db){setSync('Modo local: los datos se guardan solo en este navegador y Claude no puede verlos. Abre la app en claude.ai con tu sesión iniciada.');return}
+  if(!db){setSync(STANDALONE?(navigator.onLine?'App en tu dispositivo: funciona sin conexión. Usa «Datos» para pasar tus sesiones a Claude.':'Sin conexión · tus datos se guardan en este dispositivo'):'Modo local: los datos se guardan solo en este navegador y Claude no puede verlos. Abre la app en claude.ai con tu sesión iniciada.');return}
   col=db.collection('sesiones');
   const tm=setTimeout(()=>setSync('La base de datos tarda en responder; los datos pueden no estar al día.'),10000);
   col.onSnapshot(sn=>{
@@ -409,7 +418,33 @@ async function ask(){
 }
 $('#cf').addEventListener('submit',e=>{e.preventDefault();ask()});
 
+/* ---------- copia / importación ---------- */
+const exportTxt=()=>JSON.stringify({app:'entreno',v:1,exportado:new Date().toISOString(),sesiones:S.map(({id,...x})=>({id,...x}))});
+$('#datosBtn').onclick=()=>{
+  $('#ddInfo').textContent=col?'Estás en la versión conectada con Claude. Pega aquí los datos copiados desde la app del móvil para que Claude los vea, o copia estos datos para llevarlos a la app.':'Estás en la app de tu dispositivo. Pulsa «Copiar mis datos» y pégalos en «Datos → Importar» de la versión de claude.ai (o directamente en el chat con Claude). Para traer cambios de Claude, pega aquí sus datos.';
+  const a=$('#expFile');if(STANDALONE){try{a.href=URL.createObjectURL(new Blob([exportTxt()],{type:'application/json'}));a.download='entreno-'+today()+'.json';a.style.display='inline-flex'}catch(e){}}
+  $('#dd').showModal()};
+$('#ddX').onclick=()=>$('#dd').close();
+$('#expCopy').onclick=async()=>{try{await navigator.clipboard.writeText(exportTxt());toast(`Copiadas ${S.length} sesiones`)}catch(e){$('#impTxt').value=exportTxt();$('#impTxt').select();toast('Selecciona el texto y cópialo')}};
+async function importar(txt){
+  let d;try{d=JSON.parse(txt)}catch(e){return toast('El texto no es un JSON válido')}
+  const arr=Array.isArray(d)?d:d.sesiones;if(!Array.isArray(arr))return toast('No encuentro sesiones en esos datos');
+  let n=0;for(const x of arr.slice(0,2000)){if(!x||!x.id||!/^\d{4}-\d{2}-\d{2}$/.test(x.fecha||''))continue;const id=String(x.id).replace(/[^\w.~:@+-]/g,'').slice(0,60);if(!id)continue;const e=S.find(s=>s.id===id);if(e&&(e.act||'')>=(x.act||''))continue;await saveRaw({...x,id});n++}
+  if(!col)localSave();render();$('#dd').close();toast(n?`Importadas ${n} sesiones`:'Todo estaba ya al día');
+}
+async function saveRaw(x){const o={...clean(x),act:x.act||new Date().toISOString()},i=S.findIndex(s=>s.id===x.id);if(i>=0)S[i]={id:x.id,...o};else S.push({id:x.id,...o});if(col){try{await col.doc(x.id).set(o)}catch(e){}}}
+$('#impBtn').onclick=()=>importar($('#impTxt').value);
+$('#impFile').onchange=async e=>{const f=e.target.files[0];if(f)importar(await f.text())};
+
+/* ---------- app instalable (fuera de claude.ai) ---------- */
+if(STANDALONE){
+  for(const [rel,href] of [['manifest','manifest.webmanifest'],['apple-touch-icon','icon-180.png']]){const l=document.createElement('link');l.rel=rel;l.href=href;document.head.append(l)}
+  const m=document.createElement('meta');m.name='theme-color';m.content='#12151c';document.head.append(m);
+  if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js').catch(()=>{});
+  addEventListener('online',()=>connect());addEventListener('offline',()=>connect());
+}
 render();connect();
+if(STANDALONE)$('#coachBtn').hidden=true;
 use('sample').then(s=>{sample=s;if(!s)$('#coachBtn').title='Disponible al abrir la app en claude.ai'}).catch(()=>{});
 }
 </script>
